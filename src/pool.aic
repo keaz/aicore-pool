@@ -46,8 +46,8 @@ pub struct PoolConfig {
     pub health_check_ms: Int,
 }
 
-/// A pool of `T`. All copies are the same pool. When the last copy is gone, the pool destroys
-/// all connections, also those that are in use: keep a copy as long as you use a connection.
+/// A pool of `T`. All copies are the same pool. The pool ends with `close_pool`, or when the last
+/// copy is gone.
 pub struct Pool[T] {
     events: Sender[Event[T]],
     /// Nobody sends here. The channel closes with the last `Pool`.
@@ -55,8 +55,8 @@ pub struct Pool[T] {
     acquire_timeout_ms: Int,
 }
 
-/// A connection that the pool lent. End the loan with `release` or `discard`. A loan does not
-/// keep the pool.
+/// A connection that the pool lent. End the loan with `release` or `discard`. The connection
+/// works until then, also when the pool has ended.
 pub struct PooledConn[T] {
     id: Int,
     events: Sender[Event[T]],
@@ -75,9 +75,13 @@ pub struct PoolStats {
 struct Lease[T] {
     id: Int,
     value: T,
+    events: Sender[Event[T]],
 }
 
 enum Event[T] {
+    /// The first event: a sender for the loans. The manager lets go of it when the pool ends, so
+    /// that the channel closes with the last loan and the last copy of the pool.
+    Start(Sender[Event[T]]),
     Acquire(Sender[Result[PooledConn[T], PoolError]]),
     Release(Lease[T]),
     Discard(Lease[T]),
@@ -243,39 +247,71 @@ fn serve[T, effect E](
     state
 }
 
-/// Destroys all connections and answers everybody who still waits.
-fn end[T, effect E](
-    state: State[T],
-    events: Receiver[Event[T]],
-    own: Sender[Event[T]],
-    destroy: Fn(T) -> () effects { E },
-) -> () effects { concurrency, E } {
+/// Ends the channel and answers everybody who still asks. `sender` is any sender of it.
+fn close_events[T](events: Receiver[Event[T]], sender: Sender[Event[T]]) -> ()
+    effects { concurrency }
+{
     // After this, no event comes any more. The ones that are there can still be read.
-    let _ = close_sender(own);
+    let _ = close_sender(sender);
+    while let Ok(event) = try_recv(events) {
+        refuse(event);
+    }
+}
+
+/// The answer of a pool that has ended.
+fn refuse[T](event: Event[T]) -> () effects { concurrency } {
+    match event {
+        Acquire(reply) => {
+            let _ = send(reply, Err(PoolError::Closed));
+        },
+        Stats(reply) => {
+            let _ = send(reply, no_stats());
+        },
+        Close(reply) => {
+            let _ = send(reply, true);
+        },
+        Start(_) | Release(_) | Discard(_) => (),
+    }
+}
+
+/// Destroys the free connections and refuses everybody who waits for one.
+fn end_free[T, effect E](state: State[T], destroy: Fn(T) -> () effects { E }) -> State[T]
+    effects { concurrency, E }
+{
+    let mut state = state;
     for entry in state.idle {
-        destroy(entry.value);
-    };
-    for entry in state.in_use {
         destroy(entry.value);
     };
     for waiting in state.waiting {
         let _ = send(waiting.reply, Err(PoolError::Closed));
     };
-    loop {
-        match try_recv(events) {
-            Ok(Acquire(reply)) => {
-                let _ = send(reply, Err(PoolError::Closed));
+    state.idle = [];
+    state.waiting = [];
+    state
+}
+
+/// Destroys each connection that is in use when its loan ends.
+fn end_loans[T, effect E](
+    state: State[T],
+    events: Receiver[Event[T]],
+    destroy: Fn(T) -> () effects { E },
+) -> () effects { concurrency, E } {
+    let mut state = state;
+    while let Ok(event) = recv(events) {
+        match event {
+            Release(lease) | Discard(lease) => if state.take(lease.id).is_some() {
+                destroy(lease.value);
+                if state.in_use.len == 0 {
+                    close_events(events, lease.events);
+                    return ();
+                };
             },
-            Ok(Stats(reply)) => {
-                let _ = send(reply, no_stats());
-            },
-            Ok(Close(reply)) => {
-                let _ = send(reply, true);
-            },
-            // Its connection was in `in_use`.
-            Ok(Release(_)) | Ok(Discard(_)) => (),
-            Err(_) => break,
-        }
+            other => refuse(other),
+        };
+    };
+    // The channel is closed, so nobody has these any more. No `release` came for them.
+    for entry in state.in_use {
+        destroy(entry.value);
     }
 }
 
@@ -283,8 +319,32 @@ fn no_stats() -> PoolStats {
     PoolStats {total: 0, idle: 0, in_use: 0, created: 0, destroyed: 0}
 }
 
-/// The task of the pool. `own` keeps the channel open, and each loan gets a copy of it.
+/// The task of the pool.
 fn manage[T, effect E](
+    events: Receiver[Event[T]],
+    owners: Receiver[Bool],
+    config: PoolConfig,
+    create: Fn() -> Result[T, PoolError] effects { E },
+    health_check: Fn(T) -> Bool effects { E },
+    destroy: Fn(T) -> () effects { E },
+) -> () effects { concurrency, time, E } capabilities { time } {
+    let state = {
+        let Ok(Start(own)) = recv(events) else {
+            return ();
+        };
+        let state = lend(events, own, owners, config, create, health_check, destroy);
+        if state.in_use.len == 0 {
+            close_events(events, own);
+            return ();
+        };
+        state
+    };
+    end_loans(state, events, destroy)
+}
+
+/// Works until the pool ends, and destroys the free connections then. `own` keeps the channel
+/// open, and each loan gets a copy of it.
+fn lend[T, effect E](
     events: Receiver[Event[T]],
     own: Sender[Event[T]],
     owners: Receiver[Bool],
@@ -292,7 +352,7 @@ fn manage[T, effect E](
     create: Fn() -> Result[T, PoolError] effects { E },
     health_check: Fn(T) -> Bool effects { E },
     destroy: Fn(T) -> () effects { E },
-) -> () effects { concurrency, time, E } capabilities { time } {
+) -> State[T] effects { concurrency, time, E } capabilities { time } {
     let mut state: State[T] = State {
         idle: [],
         in_use: [],
@@ -330,16 +390,14 @@ fn manage[T, effect E](
             Ok(Stats(reply)) => {
                 let _ = send(reply, state.stats());
             },
+            Ok(Start(_)) => (),
             Ok(Close(reply)) => {
-                end(state, events, own, destroy);
+                let ended = end_free(state, destroy);
                 let _ = send(reply, true);
-                break;
+                return ended;
             },
             Err(_) => match try_recv(owners) {
-                Err(Closed) => {
-                    end(state, events, own, destroy);
-                    break;
-                },
+                Err(Closed) => return end_free(state, destroy),
                 _ => (),
             },
         }
@@ -372,16 +430,12 @@ pub fn new_pool[T, effect E](
         return Err(ConnectionFailed());
     };
     let started = try_spawn_named("pool-manager", || -> () {
-        manage(events, sender, all_gone, config, create, health_check, destroy)
+        manage(events, all_gone, config, create, health_check, destroy)
     });
-    match started {
-        Ok(_) => Ok(Pool {
-            events: sender,
-            owners: owners,
-            acquire_timeout_ms: config.acquire_timeout_ms,
-        }),
-        Err(_) => Err(ConnectionFailed()),
-    }
+    if started.is_err() || send(sender, Start(sender)).is_err() {
+        return Err(ConnectionFailed());
+    };
+    Ok(Pool {events: sender, owners: owners, acquire_timeout_ms: config.acquire_timeout_ms})
 }
 
 fn min(a: Int, b: Int) -> Int {
@@ -406,28 +460,27 @@ fn max(a: Int, b: Int) -> Int {
 /// The error is `Timeout` after `acquire_timeout_ms`, `Closed` for a closed pool, or the error
 /// of `create`.
 pub fn acquire[T](pool: Pool[T]) -> Result[PooledConn[T], PoolError]
-    effects { concurrency }
-    capabilities { concurrency }
+    effects { concurrency, time }
+    capabilities { concurrency, time }
 {
     let Ok(reply, answer) = try_buffered_channel::[Result[PooledConn[T], PoolError]](1) else {
         return Err(PoolError::Closed);
     };
     // The loan gets its sender from the manager. If this function kept `pool.events`, it would
     // take the pool, and the pool would end here when this is its last use.
-    let mut left = pool.acquire_timeout_ms;
+    let end = deadline_after_ms(pool.acquire_timeout_ms);
     // The channel of the pool is full when many callers come during a slow `create`.
     loop {
         match try_send(pool.events, Acquire(reply)) {
             Ok(_) => break,
-            Err(Full) => if left <= 0 {
+            Err(Full) => if remaining_ms(end) == 0 {
                 return Err(PoolError::Timeout);
             },
             Err(_) => return Err(PoolError::Closed),
         };
-        let _ = recv_timeout(answer, 1);
-        left -= 1;
+        sleep_ms(1);
     };
-    match recv_timeout(answer, left) {
+    match recv_timeout(answer, remaining_ms(end)) {
         Ok(got) => got,
         Err(_) => {
             // After this, the manager cannot answer. It can have done so just before.
@@ -440,14 +493,14 @@ pub fn acquire[T](pool: Pool[T]) -> Result[PooledConn[T], PoolError]
     }
 }
 
-/// Gives a connection back to its pool. A closed pool has destroyed it already.
+/// Gives a connection back to its pool. A pool that has ended destroys it.
 pub fn release[T](conn: PooledConn[T]) -> () effects { concurrency } {
-    let _ = send(conn.events, Release(Lease {id: conn.id, value: conn.value}));
+    let _ = send(conn.events, Release(Lease {id: conn.id, value: conn.value, events: conn.events}));
 }
 
 /// Gives back a connection that does not work any more. The pool destroys it.
 pub fn discard[T](conn: PooledConn[T]) -> () effects { concurrency } {
-    let _ = send(conn.events, Discard(Lease {id: conn.id, value: conn.value}));
+    let _ = send(conn.events, Discard(Lease {id: conn.id, value: conn.value, events: conn.events}));
 }
 
 /// Sends the manager a request that it answers through a channel. This function has the only
@@ -476,8 +529,8 @@ pub fn pool_stats[T](pool: Pool[T]) -> PoolStats
     stats.unwrap_or(no_stats())
 }
 
-/// Destroys all connections, also those that are in use, and ends the pool for all copies. It
-/// returns after the last `destroy`.
+/// Ends the pool for all copies, and returns when all free connections are destroyed. It does not
+/// wait for the ones that are in use: the pool destroys each of them when its loan ends.
 pub fn close_pool[T](pool: Pool[T]) -> () effects { concurrency } capabilities { concurrency } {
     let _ = ask(pool.events, |reply: Sender[Bool]| -> Event[T] {
         Close(reply)

@@ -55,7 +55,7 @@ fn main() -> Int effects { concurrency, time } capabilities { concurrency, time 
 | `release(conn)` | Gives a connection back. |
 | `discard(conn)` | Gives back a connection that does not work any more. The pool destroys it. |
 | `pool_stats(pool)` | The numbers of the pool: `total`, `idle`, `in_use`, `created`, `destroyed`. |
-| `close_pool(pool)` | Destroys all connections and ends the pool. |
+| `close_pool(pool)` | Ends the pool. The free connections are gone when it returns. |
 
 `PoolError` says why there is no connection: `Timeout`, `Closed`, `ConnectionFailed`, and `MaxSizeReached` or `HealthCheckFailed` when your `create` returns them.
 
@@ -66,8 +66,9 @@ fn main() -> Int effects { concurrency, time } capabilities { concurrency, time 
 - **Time limits.** A free connection goes after `idle_timeout_ms` without use, or at the age of `max_lifetime_ms`. The pool never destroys a connection in use because of its age. 0 switches a limit off. The pool looks at least every 20 milliseconds.
 - **Health.** The pool calls `health_check` for a free connection every `health_check_ms`. A connection that fails goes.
 - **One task.** Each pool has one task, which calls `create`, `health_check` and `destroy` one after the other. A slow `create` lets all callers wait. Do not call `acquire` of the same pool in these functions.
-- **The end.** `close_pool` ends the pool for all copies and returns after the last `destroy`. Without it, the pool ends a moment after its last copy is gone. Call `close_pool` when the program ends right after that.
-- **Connections in use.** The end of a pool destroys them too, and `release` and `discard` do nothing then. **A loan does not keep the pool: keep a `Pool` as long as you use its connections.** A variable keeps it until the end of its block, but `return acquire(conns)` with a pool of the same function does not.
+- **The end.** `close_pool` ends the pool for all copies and returns when the free connections are destroyed. Without it, the pool ends a moment after its last copy is gone. Call `close_pool` when the program ends right after that.
+- **Connections in use.** The end of a pool does not touch them. A connection works until its loan ends, and `release` or `discard` destroys it then. So a function can make a pool and return a connection of it.
+- **Lost loans.** A connection that goes away without `release` or `discard` keeps its place in the pool. The pool destroys it when it has ended and nobody has a copy of the pool or another connection of it.
 
 `new_pool` returns `ConnectionFailed` when the program cannot start a task or open a channel.
 

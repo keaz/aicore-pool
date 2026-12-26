@@ -99,12 +99,16 @@ fn main() -> Int effects { concurrency, io, time } capabilities { concurrency, i
     };
 
     let lost = lost_loan(ended);
-    if !waits_for(ended, 104) {
+    if !waits_for(ended, 103) {
         return 1;
     };
+    // The pool is gone, and its connection works until here.
     match lost {
         Ok(conn) => release(conn),
         Err(_) => return 1,
+    };
+    if !waits_for(ended, 104) {
+        return 1;
     };
 
     // Each pool has a task, which ends without `close_pool`.

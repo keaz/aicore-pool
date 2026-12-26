@@ -65,8 +65,8 @@ fn the_pool(started: Result[Pool[Int], PoolError]) -> Pool[Int] effects { panic 
 }
 
 fn lend(pool: Pool[Int]) -> PooledConn[Int]
-    effects { concurrency, panic }
-    capabilities { concurrency }
+    effects { concurrency, panic, time }
+    capabilities { concurrency, time }
 {
     match acquire(pool) {
         Ok(conn) => conn,
@@ -81,7 +81,10 @@ fn stats(pool: Pool[Int]) -> String effects { concurrency } capabilities { concu
 }
 
 /// Lends a connection for a moment, and returns its number.
-fn use_one(pool: Pool[Int]) -> Int effects { concurrency, panic } capabilities { concurrency } {
+fn use_one(pool: Pool[Int]) -> Int
+    effects { concurrency, panic, time }
+    capabilities { concurrency, time }
+{
     let conn = lend(pool);
     release(conn);
     conn.value
@@ -244,6 +247,39 @@ fn a_caller_waits_until_its_time_is_over() -> ()
     // With no time to wait, the first call can only find a free connection.
     let quick = numbers(sized(0, 1, 0), counts());
     assert(is_timeout(acquire(quick)));
+}
+
+#[test]
+fn a_limit_holds_when_more_callers_wait_than_the_channel_can_take() -> ()
+    effects { concurrency, panic, time }
+    capabilities { concurrency, time }
+{
+    let started = new_pool(
+        sized(0, 1, 300),
+        || -> Result[Int, PoolError] {
+            sleep_ms(2000);
+            Ok(1)
+        },
+        |conn: Int| -> Bool {
+            true
+        },
+        |conn: Int| -> () {
+        },
+    );
+    let pool = the_pool(started);
+    let mut callers: Vec[Task[Bool]] = [];
+    for _ in 0..100 {
+        let Ok(caller) = try_spawn(|| -> Bool {
+            let start = monotonic_ms();
+            is_timeout(acquire(pool)) && monotonic_ms() - start >= 300
+        }) else {
+            panic("no task");
+        };
+        callers = vec.push(callers, caller);
+    };
+    for caller in callers {
+        assert(join_value(caller).unwrap_or(false));
+    };
 }
 
 #[test]
@@ -410,26 +446,52 @@ fn a_pool_lives_until_the_end_of_its_block() -> ()
     wait_for(counts.destroyed, 1);
 }
 
+/// The pool ends here, and its connection stays with the caller.
+fn from_a_short_pool(counts: Counts) -> Result[PooledConn[Int], PoolError]
+    effects { concurrency, panic, time }
+    capabilities { concurrency, time }
+{
+    let pool = numbers(sized(2, 4, 10000), counts);
+    wait_for(counts.made, 2);
+    return acquire(pool);
+}
+
 #[test]
-fn a_pool_ends_with_its_last_owner() -> ()
+fn a_pool_ends_with_its_last_owner_and_a_loan_goes_on() -> ()
     effects { concurrency, panic, time }
     capabilities { concurrency, time }
 {
     let counts = counts();
-    let lost = {
-        let pool = numbers(sized(2, 4, 10000), counts);
-        let second = pool;
-        let _ = use_one(second);
-        let conn = lend(second);
-        conn
+    let Ok(conn) = from_a_short_pool(counts) else {
+        panic("no connection");
     };
-    // A loan does not keep the pool.
+    // The free one goes, and the lent one works.
+    wait_for(counts.destroyed, 1);
+    sleep_ms(100);
+    assert_eq(atomic_load(counts.destroyed), 1);
+    assert(conn.value == 1 || conn.value == 2);
+    release(conn);
     wait_for(counts.destroyed, 2);
-    release(lost);
-    discard(lost);
+    // It is gone once, also after a second call.
+    discard(conn);
+    release(conn);
     sleep_ms(50);
     assert_eq(atomic_load(counts.made), 2);
     assert_eq(atomic_load(counts.destroyed), 2);
+}
+
+#[test]
+fn a_lost_loan_ends_with_the_pool() -> ()
+    effects { concurrency, panic, time }
+    capabilities { concurrency, time }
+{
+    let counts = counts();
+    {
+        let conn = from_a_short_pool(counts);
+        assert(conn.is_ok());
+    };
+    // Nobody called `release`.
+    wait_for(counts.destroyed, 2);
 }
 
 #[test]
@@ -447,13 +509,57 @@ fn a_closed_pool_answers_at_once() -> ()
     };
     sleep_ms(50);
     close_pool(pool);
-    // Everything is destroyed when `close_pool` returns, also what is in use.
-    assert_eq(atomic_load(counts.destroyed), 1);
     assert(join_value(waiting).unwrap_or(false));
-    release(conn);
-    close_pool(pool);
     assert(is_closed(acquire(pool)));
     assert_eq(stats(pool), "0 0 0 0 0");
+    close_pool(pool);
+    // The connection in use works until its loan ends.
+    assert_eq(atomic_load(counts.destroyed), 0);
+    release(conn);
+    wait_for(counts.destroyed, 1);
+    assert(is_closed(acquire(pool)));
+    assert_eq(stats(pool), "0 0 0 0 0");
+    close_pool(pool);
+    assert_eq(atomic_load(counts.made), 1);
+}
+
+#[test]
+fn a_closed_pool_destroys_each_loan_at_its_end() -> ()
+    effects { concurrency, panic, time }
+    capabilities { concurrency, time }
+{
+    let counts = counts();
+    let pool = numbers(sized(4, 4, 10000), counts);
+    let first = lend(pool);
+    let second = lend(pool);
+    close_pool(pool);
+    // The two free ones are gone when `close_pool` returns.
+    assert_eq(atomic_load(counts.destroyed), 2);
+    discard(first);
+    wait_for(counts.destroyed, 3);
+    sleep_ms(50);
+    assert_eq(atomic_load(counts.destroyed), 3);
+    release(second);
+    wait_for(counts.destroyed, 4);
+}
+
+#[test]
+fn a_connection_gets_old_with_time_and_not_with_calls() -> ()
+    effects { concurrency, panic, time }
+    capabilities { concurrency, time }
+{
+    let counts = counts();
+    let mut config = sized(1, 1, 10000);
+    config.idle_timeout_ms = 20000;
+    config.max_lifetime_ms = 20000;
+    config.health_check_ms = 20000;
+    let pool = numbers(config, counts);
+    // The pool gets 24,000 events in much less than 20 seconds.
+    for _ in 0..12000 {
+        release(lend(pool));
+    };
+    assert_eq(atomic_load(counts.checked), 0);
+    assert_eq(atomic_load(counts.made), 1);
 }
 
 #[test]
