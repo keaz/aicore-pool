@@ -1,0 +1,120 @@
+//! `ci.sh` runs this with a check for leaks. The result is 1 when a number is wrong.
+module many_calls;
+
+import pool;
+import std.concurrent;
+import std.io;
+import std.string;
+import std.time;
+
+/// The text is a block of memory, so a lost connection is a leak.
+fn texts(ended: AtomicInt) -> Result[Pool[String], PoolError]
+    effects { concurrency, time }
+    capabilities { concurrency, time }
+{
+    let config = PoolConfig {
+        min_size: 2,
+        max_size: 4,
+        acquire_timeout_ms: 10000,
+        idle_timeout_ms: 0,
+        max_lifetime_ms: 0,
+        health_check_ms: 0,
+    };
+    let Ok(made) = try_atomic_int(0) else {
+        return Err(ConnectionFailed());
+    };
+    new_pool(
+        config,
+        || -> Result[String, PoolError] {
+            Ok(f"connection {atomic_add(made, 1)}")
+        },
+        |text: String| -> Bool {
+            true
+        },
+        |text: String| -> () {
+            let _ = atomic_add(ended, 1);
+        },
+    )
+}
+
+/// Uses a pool that has no owner after this.
+fn use_once(ended: AtomicInt) -> Result[Int, PoolError]
+    effects { concurrency, time }
+    capabilities { concurrency, time }
+{
+    let conns = texts(ended)?;
+    let conn = acquire(conns)?;
+    release(conn);
+    Ok(string.len(conn.value))
+}
+
+/// A loan that lives longer than its pool.
+fn lost_loan(ended: AtomicInt) -> Result[PooledConn[String], PoolError]
+    effects { concurrency, time }
+    capabilities { concurrency, time }
+{
+    acquire(texts(ended)?)
+}
+
+fn waits_for(ended: AtomicInt, count: Int) -> Bool
+    effects { concurrency, time }
+    capabilities { time }
+{
+    let end = deadline_after_ms(30000);
+    while atomic_load(ended) < count && remaining_ms(end) > 0 {
+        sleep_ms(1);
+    };
+    atomic_load(ended) == count
+}
+
+fn main() -> Int effects { concurrency, io, time } capabilities { concurrency, io, time } {
+    let Ok(ended) = try_atomic_int(0) else {
+        return 1;
+    };
+    let Ok(conns) = texts(ended) else {
+        return 1;
+    };
+    let mut good = 0;
+    for i in 0..500 {
+        match acquire(conns) {
+            Ok(conn) => {
+                if i % 5 == 0 {
+                    discard(conn);
+                } else {
+                    release(conn);
+                };
+                good += 1;
+            },
+            Err(_) => (),
+        };
+        let stats = pool_stats(conns);
+        if stats.total != 2 || stats.in_use != 0 {
+            good -= 1;
+        };
+    };
+    close_pool(conns);
+    println_str(f"calls: {good}, ended: {atomic_load(ended)}");
+    if good != 500 || atomic_load(ended) != 102 {
+        return 1;
+    };
+
+    let lost = lost_loan(ended);
+    if !waits_for(ended, 104) {
+        return 1;
+    };
+    match lost {
+        Ok(conn) => release(conn),
+        Err(_) => return 1,
+    };
+
+    // Each pool has a task, which ends without `close_pool`.
+    let mut used = 0;
+    for _ in 0..200 {
+        used += use_once(ended).unwrap_or(0);
+    };
+    println_str(f"used: {used}");
+    if used != 2400 || !waits_for(ended, 504) {
+        return 1;
+    };
+    0
+}

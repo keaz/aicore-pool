@@ -1,0 +1,102 @@
+//! Four tasks share two connections. A broken connection goes, and one that nobody uses too.
+module connection_pool;
+
+import pool;
+import std.concurrent;
+import std.io;
+import std.time;
+import std.vec;
+
+struct Conn {
+    id: Int,
+    works: Bool,
+}
+
+fn config() -> PoolConfig {
+    PoolConfig {
+        min_size: 1,
+        max_size: 2,
+        acquire_timeout_ms: 5000,
+        idle_timeout_ms: 50,
+        max_lifetime_ms: 0,
+        health_check_ms: 0,
+    }
+}
+
+/// Uses a connection three times. The result is how often it worked.
+fn work(conns: Pool[Conn]) -> Int effects { concurrency, time } capabilities { concurrency, time } {
+    let mut done = 0;
+    for _ in 0..3 {
+        match acquire(conns) {
+            Ok(conn) => {
+                sleep_ms(1);
+                done += 1;
+                if conn.value.works {
+                    release(conn);
+                } else {
+                    discard(conn);
+                }
+            },
+            Err(_) => (),
+        };
+    };
+    done
+}
+
+fn main() -> Int effects { concurrency, io, time } capabilities { concurrency, io, time } {
+    let Ok(made) = try_atomic_int(0) else {
+        return 1;
+    };
+    let started = new_pool(
+        config(),
+        || -> Result[Conn, PoolError] {
+            let id = atomic_add(made, 1) + 1;
+            Ok(Conn {id: id, works: id != 1})
+        },
+        |conn: Conn| -> Bool {
+            conn.works
+        },
+        |conn: Conn| -> () {
+        },
+    );
+    let Ok(conns) = started else {
+        println_str("the pool did not start");
+        return 1;
+    };
+
+    let mut tasks: Vec[Task[Int]] = [];
+    for _ in 0..4 {
+        match try_spawn(|| -> Int {
+            work(conns)
+        }) {
+            Ok(task) => {
+                tasks = vec.push(tasks, task);
+            },
+            Err(_) => (),
+        };
+    };
+    let mut done = 0;
+    for task in tasks {
+        done += join_value(task).unwrap_or(0);
+    };
+    println_str(f"uses: {done}");
+    let stats = pool_stats(conns);
+    println_str(f"at most two connections: {stats.total <= 2}, in use: {stats.in_use}");
+    println_str(f"the broken one is gone: {stats.destroyed >= 1}");
+
+    // Nobody uses them now. The pool makes one new, because `min_size` is 1.
+    let before = stats.created;
+    let end = deadline_after_ms(10000);
+    while pool_stats(conns).created == before && remaining_ms(end) > 0 {
+        sleep_ms(5);
+    };
+    println_str(f"the old ones are gone: {pool_stats(conns).created > before}");
+
+    // The program ends after this, so it waits until each connection is closed.
+    close_pool(conns);
+    println_str(match acquire(conns) {
+        Err(Closed) => "closed",
+        _ => "still open",
+    });
+    0
+}

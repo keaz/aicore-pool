@@ -1,0 +1,83 @@
+//! `ci.sh` runs this with `AIC_RT_LIMIT_CONC_TASKS=1` and a check for leaks. The result is 1
+//! when something is wrong.
+module no_task;
+
+import pool;
+import std.concurrent;
+import std.io;
+import std.time;
+
+fn numbers() -> Result[Pool[Int], PoolError]
+    effects { concurrency, time }
+    capabilities { concurrency, time }
+{
+    let config = PoolConfig {
+        min_size: 1,
+        max_size: 2,
+        acquire_timeout_ms: 5000,
+        idle_timeout_ms: 1000,
+        max_lifetime_ms: 1000,
+        health_check_ms: 1000,
+    };
+    new_pool(
+        config,
+        || -> Result[Int, PoolError] {
+            Ok(5)
+        },
+        |n: Int| -> Bool {
+            true
+        },
+        |n: Int| -> () {
+        },
+    )
+}
+
+/// The task of a closed pool ends a moment after `close_pool`.
+fn starts_again() -> Bool effects { concurrency, time } capabilities { concurrency, time } {
+    let end = deadline_after_ms(10000);
+    while remaining_ms(end) > 0 {
+        match numbers() {
+            Ok(pool) => {
+                close_pool(pool);
+                return true;
+            },
+            Err(_) => sleep_ms(1),
+        }
+    };
+    false
+}
+
+fn main() -> Int effects { concurrency, io, time } capabilities { concurrency, io, time } {
+    for _ in 0..3 {
+        if !starts_again() {
+            return 1;
+        };
+    };
+    println_str("a pool gives its task back");
+
+    // The only task waits here until the program lets it go.
+    let Ok(go, may_go) = try_buffered_channel::[Int](1) else {
+        return 1;
+    };
+    let end = deadline_after_ms(10000);
+    let waiting = loop {
+        match try_spawn(|| -> Int {
+            recv(may_go).unwrap_or(0)
+        }) {
+            Ok(task) => break task,
+            Err(_) => if remaining_ms(end) <= 0 {
+                return 1;
+            },
+        };
+        sleep_ms(1);
+    };
+    match numbers() {
+        Err(ConnectionFailed) => println_str("no task, no pool"),
+        _ => return 1,
+    };
+    let _ = send(go, 7);
+    if join_value(waiting).unwrap_or(0) != 7 {
+        return 1;
+    };
+    0
+}
