@@ -1,19 +1,19 @@
 #!/bin/sh
 # Checks the package: format, types, tests, examples and memory.
-# `AIC` names the compiler. Without it, this is `aic`.
+# `LIYANA` names the compiler. Without it, this is `liyana`.
 set -eu
 cd "$(dirname "$0")"
-AIC="${AIC:-aic}"
+LIYANA="${LIYANA:-liyana}"
 
-"$AIC" fmt . --check
-"$AIC" check .
-"$AIC" test .
-for example in examples/*.aic; do
+"$LIYANA" fmt . --check
+"$LIYANA" check .
+"$LIYANA" test .
+for example in examples/*.liy; do
     echo "run $example"
-    "$AIC" run "$example" --check-leaks
+    "$LIYANA" run "$example" --check-leaks
 done
 # These use up all tasks, or make and lose many pools.
-echo "run tests/programs/many_calls.aic"
-"$AIC" run tests/programs/many_calls.aic --check-leaks
-echo "run tests/programs/no_task.aic"
-AIC_RT_LIMIT_CONC_TASKS=1 "$AIC" run tests/programs/no_task.aic --check-leaks
+echo "run tests/programs/many_calls.liy"
+"$LIYANA" run tests/programs/many_calls.liy --check-leaks
+echo "run tests/programs/no_task.liy"
+LIYANA_RT_LIMIT_CONC_TASKS=1 "$LIYANA" run tests/programs/no_task.liy --check-leaks

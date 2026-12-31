@@ -1,6 +1,6 @@
-# Pools for AICore
+# Pools for Liyana
 
-A pool of connections with limits, waiting and health checks. This is a package for the programming language [AICore](https://github.com/keaz/aicore).
+A pool of connections with limits, waiting and health checks. This is a package for the programming language [Liyana](https://github.com/keaz/aicore).
 
 Use it for values that are expensive to make and that several tasks share, such as database connections.
 
@@ -9,7 +9,7 @@ Use it for values that are expensive to make and that several tasks share, such 
 pool = { git = "https://github.com/keaz/aicore-pool", tag = "v0.1.0" }
 ```
 
-```aic
+```liyana
 import pool;
 import std.concurrent;
 import std.time;
@@ -44,7 +44,7 @@ fn main() -> Int effects { concurrency, time } capabilities { concurrency, time 
 }
 ```
 
-[examples/connection_pool.aic](examples/connection_pool.aic) is a program with several tasks.
+[examples/connection_pool.liy](examples/connection_pool.liy) is a program with several tasks.
 
 ## Functions
 
@@ -74,9 +74,9 @@ fn main() -> Int effects { concurrency, time } capabilities { concurrency, time 
 
 ## Work on the package
 
-`./ci.sh` checks the format, the types, the tests, the examples and the memory. `AIC=<path> ./ci.sh` uses another compiler.
+`./ci.sh` checks the format, the types, the tests, the examples and the memory. `LIYANA=<path> ./ci.sh` uses another compiler.
 
-- The package is written in AICore. It has no intrinsic function and no C code.
+- The package is written in Liyana. It has no intrinsic function and no C code.
 - When it needs something that only the compiler or `std` can give, the general feature gets an issue in the compiler repository.
 
 ## License

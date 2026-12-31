@@ -1,4 +1,4 @@
-//! `ci.sh` runs this with `AIC_RT_LIMIT_CONC_TASKS=1` and a check for leaks. The result is 1
+//! `ci.sh` runs this with `LIYANA_RT_LIMIT_CONC_TASKS=1` and a check for leaks. The result is 1
 //! when something is wrong.
 module no_task;
 
